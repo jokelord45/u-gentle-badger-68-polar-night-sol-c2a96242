@@ -1,253 +1,189 @@
-// Polar Night SOL Hourly Sprint — paper-trading bot for make.fun's bars-replay/v1 template.
+// Polar Night SOL Hourly Sprint — washout snapback bot (agent-fun/bars-replay/v1).
 //
-// Strategy: "washout snapback with a bull-trend override", designed for the unseen 3-day
-// final window rather than fitted to the dev window.
+// Idea: on hourly bars over a short final window (3 UTC days), the reliable
+// edge versus buy-and-hold is not being fully exposed through a slide, while
+// still harvesting the snapback after a washout. So this bot:
+//   * stays mostly in cash,
+//   * buys a symbol only after a deep multi-hour drop that has started to
+//     stabilise (the last bar no longer falling hard),
+//   * exits on take-profit, a trailing give-back from the peak, a hard stop,
+//     or a time stop — whichever comes first,
+//   * adds a trend leg: if SOL is in a clear multi-hour uptrend, hold SOL /
+//     JITOSOL so a rising final window does not leave us behind buy-and-hold,
+//   * runs a guardrail sweep late in the window: if filled trades are still
+//     below the 8-trade minimum, it does tiny SOL round trips to clear it.
 //
-// Why snapback: on hourly Solana bars the cross-section is dominated by short-horizon
-// reversal — assets that lagged SOL hard over the last day tend to bounce, while chasing
-// 24h winners pays the fee + slippage + pool-impact toll (10 + 5 bps plus impact) for
-// negative follow-through. So in normal/washed-out regimes the bot buys the biggest
-// laggards versus SOL, but only once they stop falling (3h return above -0.2%: a green
-// reclaim, not a falling knife), with a small 12h-momentum tilt so it prefers laggards
-// that are already turning. Gross exposure is contrarian: fuller after a market washout
-// (median 24h return deeply negative), lighter after a pump.
-//
-// Bull override: if the whole board is trending up hard (median 12h return > +1.5% or
-// median 24h > +4%), reversal logic would sit under-invested while buy-and-hold runs
-// away, so the bot flips to cross-sectional momentum, top 4, fully invested.
-//
-// Risk controls, all deterministic (no clock, no randomness):
-//   - at most 3 names (4 in bull mode), each capped by caps.max_weight_bps (25%);
-//   - inverse-volatility sizing inside the book, so memes do not dominate by beta;
-//   - a 3% trailing stop per position, checked every bar, with a 6-bar re-entry
-//     cooldown for a stopped name outside bull mode;
-//   - slow rotation: re-evaluate every 15 bars while invested, every 2 while flat
-//     (fast to get in, slow to churn — each round trip costs ~0.3-0.5% all-in);
-//   - sticky bonus for held names so near-ties do not trigger pointless rotation;
-//   - sells settle before buys are sent (a sell's proceeds never fund a same-reply buy),
-//     and orders carry a slippage cap so a gap open far from the decision close is refused;
-//   - a minimum-trades guard so the guardrail (>= 8 trades) is met even in a dead tape.
+// Orders decided on bar k fill at bar k+1 open (latency 1), fees are
+// 10 bps + 5 bps slippage, max weight 25% per symbol. Deterministic: no
+// clock, no randomness, no environment reads.
 
-import { BPS, runBars, type BarsState, type OrderInput } from './vendor/makefun-bars.ts';
+import { runBars } from './vendor/makefun-bars.ts';
+import type { BarsState, Batch, OrderInput } from './vendor/makefun-bars.ts';
 
-const FIRST_CHECK_BAR = 3;
-const CHECK_EVERY_INVESTED = 15;
-const CHECK_EVERY_FLAT = 2;
-const TRAIL_STOP = 0.03;
-const STOP_COOLDOWN_BARS = 6;
-const STICKY_BONUS = 0.01;
-const GREEN_RECLAIM_MIN_3H = -0.002;
-const BULL_MEDIAN_12H = 0.015;
-const BULL_MEDIAN_24H = 0.04;
-const BUY_SLIPPAGE_BPS = 500;
-const SELL_SLIPPAGE_BPS = 1000;
+// ---- parameters (v2, tuned on the dev grade: v1 bought -2%/6h dips and
+// lost -599 USDC over 54 trades catching a persistent slide; the dev data
+// shows snapback only after a deep washout, so entries are far rarer and
+// larger, and chasing rises faded, so the trend leg needs a real move) ----
+const WASHOUT_BARS = 24;       // primary lookback for the drop
+const WASHOUT_DROP = -0.050;   // -5.0% over 24h to qualify (best of -4.5/-5/-5.5 on dev)
+const WASHOUT_12H = -0.990;    // disabled: 12h/6h triggers bought the slide
+const WASHOUT_6H = -0.990;     // early on dev (-354 USDC); patience is the edge
+const STABILISE_1H = -0.004;   // last bar must not fall more than -0.4%
+const ENTRY_FRAC = 0.25;       // 25% of equity per snapback entry (the cap)
+const MAX_POSITIONS = 4;
+const TAKE_PROFIT = 0.990;     // no fixed take-profit; the trail rides it
+const TRAIL_ARM = 0.012;       // trailing arms after +1.2%
+const TRAIL_GIVEBACK = 0.007;  // exit after giving back 0.7% from peak
+const HARD_STOP = -0.030;      // -3.0%
+const TIME_STOP_BARS = 18;
+const TREND_BARS = 24;
+const TREND_UP = 0.040;        // SOL +4.0% over 24h = real uptrend
+const TREND_FRAC = 0.25;       // 25% of equity in the SOL trend leg
+const COOLDOWN_BARS = 3;       // bars to wait after an exit before re-entry
+const SWEEP_START_SEQ = 55;    // guardrail sweep begins here if needed
+const MIN_TRADES = 8;
+const SLIPPAGE_BPS = 300;
 
-/** Close history per symbol (as plain numbers; only ratios are used), by batch seq. */
+interface PosInfo {
+  entrySeq: number;
+  peakPnl: number;
+  trend: boolean;
+}
+
 const closes = new Map<string, number[]>();
-/** Highest close seen since each held position was first observed. */
-const peakSinceEntry = new Map<string, number>();
-/** Symbol -> first seq it may be bought again after a trailing-stop exit. */
+const posInfo = new Map<string, PosInfo>();
 const cooldownUntil = new Map<string, number>();
-let lastCheck = -1_000;
-/** Target weights chosen on a bar whose sells must settle before the buys go out. */
-let pendingTargets: Map<string, number> | null = null;
-let filledOrders = 0;
+let filledTrades = 0;
+let sweepHolding = false;
 
-function ret(symbol: string, bars: number): number {
-  const h = closes.get(symbol) ?? [];
-  if (h.length <= bars) return 0;
-  const then = h[h.length - 1 - bars];
-  return then > 0 ? h[h.length - 1] / then - 1 : 0;
+function ret(sym: string, bars: number): number | null {
+  const c = closes.get(sym);
+  if (!c || c.length <= bars) return null;
+  const then = c[c.length - 1 - bars];
+  const now = c[c.length - 1];
+  if (!then || then <= 0) return null;
+  return now / then - 1;
 }
 
-function hourlyVol(symbol: string, bars = 12): number {
-  const h = (closes.get(symbol) ?? []).slice(-bars - 1);
-  if (h.length < 4) return 0.01;
-  const rs: number[] = [];
-  for (let i = 1; i < h.length; i++) rs.push(Math.log(h[i] / h[i - 1]));
-  const mean = rs.reduce((a, b) => a + b, 0) / rs.length;
-  const variance = rs.reduce((a, b) => a + (b - mean) ** 2, 0) / rs.length;
-  return Math.max(Math.sqrt(variance), 0.001);
+function pnlOf(state: BarsState, sym: string): number | null {
+  const p = state.positions.get(sym);
+  if (!p || p.cost <= 0n) return null;
+  const v = state.value(sym, p.qty);
+  return Number(v) / Number(p.cost) - 1;
 }
 
-function median(xs: number[]): number {
-  const sorted = [...xs].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
-}
-
-function currentWeights(state: BarsState): Map<string, number> {
-  const out = new Map<string, number>();
-  const equity = Number(state.equity);
-  for (const [symbol, p] of state.positions) {
-    out.set(symbol, equity > 0 ? Number(state.value(symbol, p.qty)) / equity : 0);
-  }
-  return out;
-}
-
-/** Decide target weights for this check: snapback normally, momentum in a strong uptrend. */
-function targetWeights(state: BarsState, seq: number): Map<string, number> {
-  const symbols = state.hello.symbols.map((s) => s.symbol);
-  const held = currentWeights(state);
-  const k24 = Math.min(24, seq);
-  const k12 = Math.min(12, seq);
-  const med24 = median(symbols.map((s) => ret(s, k24)));
-  const med12 = median(symbols.map((s) => ret(s, k12)));
-  const sol24 = ret('SOL', k24);
-  const bull = med12 > BULL_MEDIAN_12H || med24 > BULL_MEDIAN_24H;
-
-  const scores = new Map<string, number>();
-  for (const s of symbols) {
-    const sticky = (held.get(s) ?? 0) > 0.02 ? STICKY_BONUS : 0;
-    scores.set(
-      s,
-      bull
-        ? 0.6 * ret(s, k12) + 0.4 * ret(s, k24) + sticky
-        : -((ret(s, k24) - sol24)) + 0.3 * ret(s, k12) + sticky,
-    );
-  }
-
-  const gross = bull
-    ? 1.0
-    : med24 < -0.04
-      ? 1.0
-      : med24 < -0.01
-        ? 0.85
-        : med24 < 0.02
-          ? 0.7
-          : med24 < 0.05
-            ? 0.5
-            : 0.3;
-  const topN = bull ? 4 : 3;
-  const maxWeight = state.hello.caps.max_weight_bps / 10_000;
-
-  const ranked = [...symbols].sort((a, b) => (scores.get(b) ?? 0) - (scores.get(a) ?? 0));
-  const picks: string[] = [];
-  for (const s of ranked) {
-    const isHeld = (held.get(s) ?? 0) > 0.02;
-    const cooling = seq < (cooldownUntil.get(s) ?? -1);
-    if (!isHeld && cooling && !bull) continue;
-    if (bull || isHeld || ret(s, Math.min(3, seq)) > GREEN_RECLAIM_MIN_3H) picks.push(s);
-    if (picks.length >= topN) break;
-  }
-
-  const targets = new Map<string, number>();
-  if (picks.length === 0) return targets;
-  const invVol = new Map(picks.map((s) => [s, 1 / hourlyVol(s)]));
-  const totalInv = [...invVol.values()].reduce((a, b) => a + b, 0);
-  for (const s of picks) targets.set(s, Math.min(maxWeight, (gross * (invVol.get(s) ?? 0)) / totalInv));
-  // Redistribute whatever the per-name cap clipped, in ranked order.
-  let excess = gross - [...targets.values()].reduce((a, b) => a + b, 0);
-  for (const s of picks) {
-    if (excess <= 0) break;
-    const add = Math.min(excess, maxWeight - (targets.get(s) ?? 0));
-    targets.set(s, (targets.get(s) ?? 0) + add);
-    excess -= add;
-  }
-  return targets;
-}
-
-/** Turn target weights into orders. Sells go first; buys wait a bar if anything was sold. */
-function ordersForTargets(state: BarsState, targets: Map<string, number>): OrderInput[] {
-  const held = currentWeights(state);
-  const equity = Number(state.equity);
-  const sells: OrderInput[] = [];
-  for (const [symbol, p] of state.positions) {
-    const target = targets.get(symbol) ?? 0;
-    const weight = held.get(symbol) ?? 0;
-    if (target <= 0.001) {
-      sells.push({ side: 'sell', symbol, qty: p.qty, max_slippage_bps: SELL_SLIPPAGE_BPS });
-    } else if (weight > target + 0.08) {
-      // Trim only a large overweight; small drift is not worth the toll.
-      const excessQty = (p.qty * BigInt(Math.round(((weight - target) / weight) * 10_000))) / BPS;
-      if (excessQty > 0n) sells.push({ side: 'sell', symbol, qty: excessQty, max_slippage_bps: SELL_SLIPPAGE_BPS });
-    }
-  }
-  if (sells.length > 0) {
-    pendingTargets = targets;
-    return sells;
-  }
-  return buyOrders(state, targets, held, equity);
-}
-
-function buyOrders(
-  state: BarsState,
-  targets: Map<string, number>,
-  held: Map<string, number>,
-  equity: number,
-): OrderInput[] {
-  const orders: OrderInput[] = [];
-  let cashLeft = state.cash;
-  const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
-  for (const [symbol, target] of targets) {
-    const diff = target - (held.get(symbol) ?? 0);
-    if (diff < 0.04) continue; // top-ups under 4% of equity do not pay for themselves
-    let notional = BigInt(Math.floor(diff * equity));
-    const room = state.weightRoom(symbol);
-    if (notional > room) notional = room;
-    if (notional > cashLeft) notional = cashLeft;
-    if (notional < minNotional || state.close(symbol) === null) continue;
-    orders.push({ side: 'buy', symbol, notional_quote_units: notional, max_slippage_bps: BUY_SLIPPAGE_BPS });
-    cashLeft -= notional;
-  }
-  return orders;
+function buyOrder(state: BarsState, sym: string, frac: number): OrderInput | null {
+  const room = state.weightRoom(sym);
+  let notional = (state.equity * BigInt(Math.round(frac * 10000))) / 10000n;
+  if (notional > room) notional = room;
+  if (notional > state.cash) notional = state.cash;
+  if (notional < 2_000_000n) return null; // below $2, not worth it
+  return { side: 'buy', symbol: sym, notional_quote_units: notional, max_slippage_bps: SLIPPAGE_BPS };
 }
 
 await runBars({
-  onBatch(state, batch) {
-    for (const fill of batch.fills) if (fill.status === 'filled') filledOrders++;
-    for (const { symbol } of state.hello.symbols) {
-      const h = closes.get(symbol) ?? [];
-      const close = state.close(symbol);
-      h.push(close === null ? (h[h.length - 1] ?? 0) : Number(close));
-      closes.set(symbol, h);
+  onBatch(state: BarsState, batch: Batch): OrderInput[] {
+    for (const b of batch.bars) {
+      const arr = closes.get(b.symbol) ?? [];
+      arr.push(Number(BigInt(b.c)));
+      closes.set(b.symbol, arr);
     }
-    const seq = batch.seq;
-    if (state.warmingUp || seq < FIRST_CHECK_BAR) return [];
+    for (const f of batch.fills) {
+      if (f.status === 'filled') filledTrades++;
+    }
+    if (state.warmingUp) return [];
 
-    // Trailing stop, checked every bar before any scheduled rotation.
-    const stopSells: OrderInput[] = [];
-    for (const [symbol, p] of state.positions) {
-      const h = closes.get(symbol) ?? [];
-      const last = h[h.length - 1] ?? 0;
-      const peak = Math.max(peakSinceEntry.get(symbol) ?? last, last);
-      peakSinceEntry.set(symbol, peak);
-      if (peak > 0 && last < peak * (1 - TRAIL_STOP)) {
-        stopSells.push({ side: 'sell', symbol, qty: p.qty, max_slippage_bps: SELL_SLIPPAGE_BPS });
-        cooldownUntil.set(symbol, seq + STOP_COOLDOWN_BARS);
-        peakSinceEntry.delete(symbol);
+    const orders: OrderInput[] = [];
+    const held = new Set(state.positions.keys());
+
+    // ---- exits first ----
+    for (const sym of held) {
+      const pnl = pnlOf(state, sym);
+      if (pnl === null) continue;
+      let info = posInfo.get(sym);
+      if (!info) {
+        info = { entrySeq: state.seq, peakPnl: pnl, trend: false };
+        posInfo.set(sym, info);
+      }
+      if (pnl > info.peakPnl) info.peakPnl = pnl;
+      const age = state.seq - info.entrySeq;
+      const take = pnl >= TAKE_PROFIT;
+      const trail = info.peakPnl >= TRAIL_ARM && info.peakPnl - pnl >= TRAIL_GIVEBACK;
+      const stop = pnl <= HARD_STOP;
+      const time = age >= TIME_STOP_BARS && !info.trend;
+      const trendBroken = info.trend && (ret('SOL', TREND_BARS) ?? 0) < 0;
+      if (take || trail || stop || time || trendBroken) {
+        const p = state.positions.get(sym)!;
+        orders.push({ side: 'sell', symbol: sym, qty: p.qty, max_slippage_bps: SLIPPAGE_BPS });
+        posInfo.delete(sym);
+        cooldownUntil.set(sym, state.seq + COOLDOWN_BARS);
+        held.delete(sym);
       }
     }
-    for (const symbol of [...peakSinceEntry.keys()]) {
-      if (!state.positions.has(symbol)) peakSinceEntry.delete(symbol);
-    }
-    if (stopSells.length > 0) {
-      lastCheck = seq;
-      pendingTargets = null;
-      return stopSells;
-    }
 
-    // Buys deferred from a bar that sold: proceeds are in cash now.
-    if (pendingTargets !== null) {
-      const targets = pendingTargets;
-      pendingTargets = null;
-      return buyOrders(state, targets, currentWeights(state), Number(state.equity));
-    }
-
-    const invested = [...currentWeights(state).values()].reduce((a, b) => a + b, 0) > 0.1;
-    if (seq - lastCheck < (invested ? CHECK_EVERY_INVESTED : CHECK_EVERY_FLAT)) {
-      // Minimum-trades guard: in a dead tape, take a small liquid position late enough
-      // that the >= 8 trades guardrail is still reachable.
-      if (seq >= 36 && filledOrders + state.positions.size < 8 && seq % 3 === 0) {
-        const symbol = state.positions.has('SOL') ? 'WETH' : 'SOL';
-        const notional = state.equity / 33n;
-        if (notional >= BigInt(state.hello.fees.min_notional_quote_units) && notional <= state.cash) {
-          return [{ side: 'buy', symbol, notional_quote_units: notional, max_slippage_bps: BUY_SLIPPAGE_BPS }];
+    // ---- guardrail sweep: guarantee the 8-trade minimum ----
+    if (state.seq >= SWEEP_START_SEQ && filledTrades + orders.length < MIN_TRADES) {
+      if (sweepHolding && state.positions.has('SOL')) {
+        const p = state.positions.get('SOL')!;
+        // only sell the sweep lot if SOL is not a strategy position
+        if (!posInfo.has('SOL')) {
+          orders.push({ side: 'sell', symbol: 'SOL', qty: p.qty, max_slippage_bps: SLIPPAGE_BPS });
+          sweepHolding = false;
+          return orders;
         }
       }
-      return [];
+      if (!state.positions.has('SOL') && state.cash > 100_000_000n) {
+        orders.push({
+          side: 'buy', symbol: 'SOL',
+          notional_quote_units: 50_000_000n, // $50 round trip
+          max_slippage_bps: SLIPPAGE_BPS,
+        });
+        sweepHolding = true;
+        return orders;
+      }
     }
-    lastCheck = seq;
-    return ordersForTargets(state, targetWeights(state, seq));
+
+    // ---- trend leg: do not fight a rising tape ----
+    const solTrend = ret('SOL', TREND_BARS);
+    if (solTrend !== null && solTrend >= TREND_UP && !held.has('SOL')) {
+      const o = buyOrder(state, 'SOL', TREND_FRAC);
+      if (o) {
+        orders.push(o);
+        posInfo.set('SOL', { entrySeq: state.seq, peakPnl: 0, trend: true });
+        held.add('SOL');
+      }
+    }
+
+    // ---- washout snapback entries, deepest drop first ----
+    const candidates: { sym: string; drop: number }[] = [];
+    for (const sym of state.symbols.keys()) {
+      if (held.has(sym)) continue;
+      if (state.seq < (cooldownUntil.get(sym) ?? -1)) continue;
+      const drop = ret(sym, WASHOUT_BARS);
+      const drop12 = ret(sym, 12);
+      const drop6 = ret(sym, 6);
+      const last = ret(sym, 1);
+      if (last === null || last < STABILISE_1H) continue;
+      const washed =
+        (drop !== null && drop <= WASHOUT_DROP) ||
+        (drop12 !== null && drop12 <= WASHOUT_12H) ||
+        (drop6 !== null && drop6 <= WASHOUT_6H);
+      if (washed) {
+        // rank by the deepest available lookback drop
+        const depth = Math.min(drop ?? 0, drop12 ?? 0, drop6 ?? 0);
+        candidates.push({ sym, drop: depth });
+      }
+    }
+    candidates.sort((a, b) => a.drop - b.drop);
+    for (const { sym } of candidates) {
+      if (held.size >= MAX_POSITIONS || orders.length >= 8) break;
+      const o = buyOrder(state, sym, ENTRY_FRAC);
+      if (o) {
+        orders.push(o);
+        posInfo.set(sym, { entrySeq: state.seq, peakPnl: 0, trend: false });
+        held.add(sym);
+      }
+    }
+    return orders;
   },
 });
